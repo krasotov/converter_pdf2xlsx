@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 
 import pymupdf
-from PIL import Image
+from PIL import Image, ImageOps
 
 from convert import Item, Result, ocr_image, parse_number
 
@@ -55,7 +55,7 @@ def _money(text: str) -> Decimal | None:
 
 def _qty(text: str) -> Decimal | None:
     raw = re.sub(r"[^\d,.]", "", text)
-    if re.fullmatch(r"\d+[,.]\d{3}", raw):
+    if re.fullmatch(r"\d+[,.]\d{1,3}", raw):
         return parse_number(raw)
     return None
 
@@ -121,7 +121,7 @@ def _row_no(text: str, x: float, last: int) -> int | None:
         number = int(text)
         return number if 1 <= number <= 400 else None
     match = re.match(r"^(\d{1,3})(?:\s+|(?=[A-ZА-ЯЁ]))", text)
-    if not match:
+    if not match or x > 0.08:
         return None
     number = int(match.group(1))
     return number if 1 <= number <= 400 else None
@@ -210,7 +210,53 @@ def _align(
     return qty, price, wo, vat, total
 
 
+def _glue_number(left: str, right: str) -> bool:
+    left = left.strip()
+    right = right.strip().replace(" ", "")
+    return bool(re.fullmatch(r"\d{1,3}", left) and re.fullmatch(r"\d{3}(?:[,.]\d{1,2})?", right))
+
+
+def _merge_amounts(toks: list, shift: float) -> list:
+    """Tesseract splits «2 185,57» into «2» and «185,57». Glue them back."""
+    merged = []
+    for line in _lines(toks):
+        groups: dict[str, list] = {}
+        order = []
+        for tok in line:
+            kind = _band(tok.x, shift)
+            if kind not in groups:
+                order.append(kind)
+                groups[kind] = []
+            groups[kind].append(tok)
+        for kind in order:
+            group = groups[kind]
+            if kind not in {"qty", "price", "wo", "vat", "sum"}:
+                merged.extend(group)
+                continue
+            group.sort(key=lambda item: item.x)
+            buf = None
+            for tok in group:
+                if buf is not None and tok.x - buf.r < 0.02 and _glue_number(buf.text, tok.text):
+                    buf = type(buf)(
+                        f"{buf.text} {tok.text}",
+                        buf.x,
+                        min(buf.y, tok.y),
+                        tok.r,
+                        max(buf.b, tok.b),
+                        min(buf.conf, tok.conf),
+                    )
+                else:
+                    if buf is not None:
+                        merged.append(buf)
+                    buf = tok
+            if buf is not None:
+                merged.append(buf)
+    return merged
+
+
 def _page_rows(toks: list) -> tuple[list[TorgRow], list | None]:
+    shift_hint = _shift(_lines(toks))
+    toks = _merge_amounts(toks, shift_hint)
     lines = _lines(toks)
     shift = _shift(lines)
     best_i = None
@@ -382,7 +428,214 @@ def _stated(toks: list) -> tuple[Decimal | None, Decimal | None, Decimal | None]
     return None, None, None
 
 
+def _vision_available() -> bool:
+    try:
+        import ocrmac  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def _qstrip(image: Image.Image, box: tuple[float, float, float, float]) -> list[dict]:
+    from convert import _tesseract_ocr
+
+    width, height = image.size
+    x0, y0, x1, y1 = box
+    crop = image.crop((int(x0 * width), int(y0 * height), int(x1 * width), int(y1 * height)))
+    if crop.size[0] < 520:
+        crop = crop.resize((crop.size[0] * 2, crop.size[1] * 2), Image.Resampling.LANCZOS)
+    if crop.mode != "RGB":
+        crop = crop.convert("RGB")
+    span = y1 - y0
+    return [{"t": token.text, "y": y0 + token.y * span} for token in _tesseract_ocr(crop)]
+
+
+def _glue_column(tokens: list[dict]) -> list[dict]:
+    tokens = sorted(tokens, key=lambda item: item["y"])
+    glued = []
+    for token in tokens:
+        if (
+            glued
+            and abs(token["y"] - glued[-1]["y"]) < 0.008
+            and re.fullmatch(r"\d{1,3}", glued[-1]["t"])
+            and re.match(r"\d{3}", token["t"])
+        ):
+            glued[-1] = {"t": f"{glued[-1]['t']} {token['t']}", "y": glued[-1]["y"]}
+        else:
+            glued.append(dict(token))
+    return glued
+
+
+def _restore_wo(wo: Decimal | None, price: Decimal | None) -> Decimal | None:
+    if wo is None or price is None or wo >= price:
+        return wo
+    whole, frac = f"{wo:.2f}".split(".")
+    for digit in range(1, 10):
+        candidate = Decimal(f"{digit}{whole}.{frac}")
+        qty = (candidate / price).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if qty > 0 and abs(_q2(qty * price) - candidate) <= Decimal("0.2"):
+            return candidate
+    return wo
+
+
+def _repair_pair(wo: Decimal | None, total: Decimal | None, price: Decimal | None):
+    wo = _restore_wo(wo, price)
+    if wo is not None and total is not None and abs(_q2(wo * (1 + RATE)) - total) <= Decimal("0.25"):
+        return wo, total
+    if wo is not None and (total is None or total < wo):
+        return wo, _q2(wo * (1 + RATE))
+    if wo is not None and total is not None and _q2(wo * (1 + RATE)) < total * Decimal("0.5"):
+        return _q2(total / (1 + RATE)), total
+    if wo is not None and total is not None and _q2(wo * (1 + RATE)) >= total:
+        return wo, _q2(wo * (1 + RATE))
+    if total is not None and wo is None:
+        return _q2(total / (1 + RATE)), total
+    if wo is not None:
+        return wo, _q2(wo * (1 + RATE))
+    return wo, total
+
+
+def _parse_strips(doc: pymupdf.Document, progress=None) -> Result:
+    """Windows Tesseract reads this dense table by columns, not as a whole page."""
+    rows: list[TorgRow] = []
+    meta = {"no": "", "date": "", "supplier": "", "buyer": ""}
+    stated_wo = stated_vat = stated_total = None
+    for index, page in enumerate(doc):
+        if progress:
+            progress(index, doc.page_count, f"Страница {index + 1} из {doc.page_count}")
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(4, 4), alpha=False)
+        image = ImageOps.autocontrast(ImageOps.grayscale(Image.frombytes("RGB", [pix.width, pix.height], pix.samples)))
+        if index == 0:
+            header = " ".join(token["t"] for token in _qstrip(image, (0.0, 0.0, 1.0, 0.48)))
+            meta = _meta_blob(header)
+        labels = _qstrip(image, (0.32, 0.12, 0.58, 0.99))
+        footer = min(
+            (token["y"] for token in labels if re.search(r"итого|всего", token["t"], re.I)),
+            default=0.97,
+        )
+        top = 0.52 if index == 0 else 0.15
+        columns = {}
+        for key, x0, x1 in (
+            ("name", 0.02, 0.23),
+            ("code", 0.23, 0.32),
+            ("unit", 0.31, 0.36),
+            ("qty", 0.55, 0.64),
+            ("price", 0.63, 0.715),
+            ("wo", 0.70, 0.78),
+            ("sum", 0.90, 0.995),
+        ):
+            columns[key] = [
+                token
+                for token in _glue_column(_qstrip(image, (x0, top, x1, min(footer, 0.99))))
+                if token["y"] < footer - 0.006
+            ]
+        anchors = [token for token in columns["wo"] if _money(token["t"]) is not None]
+        anchors.sort(key=lambda token: token["y"])
+        compact = []
+        for token in anchors:
+            if compact and token["y"] - compact[-1]["y"] < 0.012:
+                continue
+            compact.append(token)
+        anchors = compact
+        for i, anchor in enumerate(anchors):
+            low = anchor["y"] - 0.018 if i == 0 else (anchors[i - 1]["y"] + anchor["y"]) / 2
+            high = footer if i + 1 == len(anchors) else (anchor["y"] + anchors[i + 1]["y"]) / 2
+
+            def in_span(token: dict) -> bool:
+                return low <= token["y"] < high
+
+            def first_money(key: str):
+                for token in columns[key]:
+                    if in_span(token):
+                        value = _money(token["t"])
+                        if value is not None:
+                            return value
+                return None
+
+            wo, total = _repair_pair(first_money("wo"), first_money("sum"), first_money("price"))
+            price = first_money("price")
+            if price is not None and wo is not None and price > wo:
+                fixed = _restore_wo(wo, price)
+                if fixed != wo:
+                    wo, total = fixed, _q2(fixed * (1 + RATE))
+            qty = None
+            for token in columns["qty"]:
+                if in_span(token):
+                    qty = _qty(token["t"])
+                    if qty is not None:
+                        break
+            if price and wo and price > 0:
+                ratio = wo / price
+                as_int = ratio.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                if as_int > 0 and abs(_q2(as_int * price) - wo) <= Decimal("0.35"):
+                    qty = as_int
+            name = _clean(
+                " ".join(
+                    token["t"]
+                    for token in columns["name"]
+                    if in_span(token) and token["t"].lower() not in {"наименование", "характеристика", "сорт", "код"}
+                )
+            )
+            code = _code([token["t"] for token in columns["code"] if in_span(token)])
+            unit = _unit([token["t"] for token in columns["unit"] if in_span(token)], [])
+            if re.search(r"накладн|доверенност|всего мест", name, re.I):
+                continue
+            if total is not None and total > Decimal("100000"):
+                continue
+            if not name and total is None:
+                continue
+            vat = _q2(total - wo) if total is not None and wo is not None else None
+            rows.append(TorgRow(len(rows) + 1, code, name, unit, qty, price, wo, "22%", vat, total))
+        if index == doc.page_count - 1:
+            tail = _glue_column(_qstrip(image, (0.55, footer, 0.995, min(footer + 0.12, 0.99))))
+            amounts = [value for token in tail if (value := _money(token["t"])) is not None]
+            if amounts:
+                stated_total = max(amounts)
+                stated_wo = _q2(stated_total / (1 + RATE))
+                stated_vat = _q2(stated_total - stated_wo)
+    items = [Item(row.n, row.code, row.name, row.qty, row.unit, row.price, row.sum_w) for row in rows]
+    result = Result(
+        items=items,
+        supplier=meta.get("supplier", ""),
+        buyer=meta.get("buyer", ""),
+        invoice_no=meta.get("no", ""),
+        invoice_date=meta.get("date", ""),
+        stated_total=stated_total,
+        stated_vat=stated_vat,
+        stated_wo=stated_wo,
+    )
+    result.kind = "items"
+    result.torg_rows = rows
+    if not rows:
+        result.warnings.append("Позиции не распознаны.")
+    elif stated_total is not None and abs(result.total - stated_total) > Decimal("1"):
+        result.warnings.append(f"Сумма строк {result.total} отличается от итога накладной {stated_total}.")
+    return result
+
+
+def _meta_blob(blob: str) -> dict[str, str]:
+    meta = {"no": "", "date": "", "supplier": "", "buyer": ""}
+    match = re.search(r"ТОВАРНАЯ НАКЛАДНАЯ\s+(?:\d{2}\.\d{2}\.\d{4}\s+)?(\d{3,})", blob, re.I)
+    if not match:
+        match = re.search(r"номе\w*\s+(\d{3,})", blob, re.I)
+    if match:
+        meta["no"] = match.group(1)
+    match = re.search(r"(\d{2}\.\d{2}\.\d{4})", blob)
+    if match:
+        meta["date"] = match.group(1)
+    match = re.search(r"(ООО\s+[\"«]?[^,]{2,40})", blob)
+    if match:
+        meta["supplier"] = re.sub(r"\s+", " ", match.group(1)).strip(" ,\"")
+    match = re.search(r"Грузополучатель\s+(.+?)\s*,?\s*ИНН\s*(\d+)", blob, re.I)
+    if match:
+        buyer = re.sub(r"\s+\d{3,}\s+", " ", match.group(1))
+        meta["buyer"] = re.sub(r"\s+", " ", buyer).strip(" ,")
+    return meta
+
+
 def parse_torg12(doc: pymupdf.Document, progress=None, first: list | None = None) -> Result:
+    if not _vision_available():
+        return _parse_strips(doc, progress)
     rows: list[TorgRow] = []
     meta = {"no": "", "date": "", "supplier": "", "buyer": ""}
     stated_wo = stated_vat = stated_total = None
@@ -390,7 +643,7 @@ def parse_torg12(doc: pymupdf.Document, progress=None, first: list | None = None
     for i, page in enumerate(doc):
         if progress:
             progress(i, n_pages, f"Страница {i + 1} из {n_pages}")
-        toks = first if i == 0 and first is not None else _page_tokens(page)
+        toks = _page_tokens(page)
         if i == 0:
             meta = _meta(toks)
         page_rows, _footer = _page_rows(toks)
@@ -416,7 +669,7 @@ def parse_torg12(doc: pymupdf.Document, progress=None, first: list | None = None
         stated_vat=stated_vat,
         stated_wo=stated_wo,
     )
-    result.kind = "torg12"
+    result.kind = "items"
     result.torg_rows = rows
     if not rows:
         result.warnings.append("Позиции не распознаны.")
