@@ -79,6 +79,7 @@ class Result:
     warnings: list[str] = field(default_factory=list)
     kind: str = "items"
     upd_rows: list = field(default_factory=list)
+    torg_rows: list = field(default_factory=list)
     stated_wo: Decimal | None = None
 
     @property
@@ -446,6 +447,21 @@ def convert_pdf(path: str | Path, progress=None) -> Result:
             return parse_bill(doc)
         finally:
             doc.close()
+    first_layer = text_layer_tokens(doc[0]) if doc.page_count else []
+    first_tokens = first_layer if text_layer_is_useful(first_layer) else None
+    if first_tokens is None and doc.page_count:
+        pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+        first_tokens = ocr_image(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
+    peek = " ".join(tok.text for tok in first_tokens).lower().replace("ё", "е") if first_tokens else ""
+    if "торг-12" in peek or "торг 12" in peek or ("товарная накладная" in peek and "окуд" in peek):
+        from torg12 import parse_torg12
+
+        try:
+            if progress:
+                progress(0, 1, "Читаю накладную")
+            return parse_torg12(doc, progress, first=first_tokens)
+        finally:
+            doc.close()
     rows: list[dict] = []
     meta: dict[str, str] = {}
     stated_total = None
@@ -456,13 +472,16 @@ def convert_pdf(path: str | Path, progress=None) -> Result:
         for i, page in enumerate(doc):
             if progress:
                 progress(i, n_pages, f"Страница {i + 1} из {n_pages}")
-            layer = text_layer_tokens(page)
-            if text_layer_is_useful(layer):
-                toks = layer
+            if i == 0 and first_tokens is not None:
+                toks = first_tokens
             else:
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
-                image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                toks = ocr_image(image)
+                layer = text_layer_tokens(page)
+                if text_layer_is_useful(layer):
+                    toks = layer
+                else:
+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
+                    image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    toks = ocr_image(image)
             if i == 0:
                 meta = _meta(toks)
             page_rows, total_i, vat_i = _money_rows(toks)
@@ -509,6 +528,8 @@ def convert_pdf(path: str | Path, progress=None) -> Result:
 def write_xlsx(result: Result, dest: str | Path) -> Path:
     if result.kind == "upd":
         return _write_upd(result, dest)
+    if result.kind == "torg12":
+        return _write_torg12(result, dest)
     dest = Path(dest)
     wb = Workbook()
     ws = wb.active
@@ -608,6 +629,109 @@ def write_xlsx(result: Result, dest: str | Path) -> Path:
 
     for i, w in enumerate([6, 22, 78, 10, 8, 16, 16], 1):
         ws.column_dimensions[get_column_letter(i)].width = w
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_margins = PageMargins(0.4, 0.4, 0.5, 0.5, 0.2, 0.2)
+    ws.sheet_view.showGridLines = False
+    ws.print_title_rows = "1:4"
+    wb.save(dest)
+    return dest
+
+
+def _write_torg12(result: Result, dest: str | Path) -> Path:
+    dest = Path(dest)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Накладная"
+    navy = "1F4E79"
+    title = Font(name="Calibri", bold=True, size=16, color=navy)
+    sub = Font(name="Calibri", size=11, color="333333")
+    head_font = Font(name="Calibri", bold=True, color="FFFFFF", size=10)
+    cell = Font(name="Calibri", size=10)
+    bold = Font(name="Calibri", bold=True, size=11)
+    head_fill = PatternFill("solid", fgColor=navy)
+    alt = PatternFill("solid", fgColor="F3F6F9")
+    total_fill = PatternFill("solid", fgColor="E7EEF5")
+    thin = Border(
+        left=Side(style="thin", color="D9D9D9"),
+        right=Side(style="thin", color="D9D9D9"),
+        top=Side(style="thin", color="D9D9D9"),
+        bottom=Side(style="thin", color="D9D9D9"),
+    )
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    right = Alignment(horizontal="right", vertical="center")
+    bits = ["Товарная накладная"]
+    if result.invoice_no:
+        bits.append(f"№ {result.invoice_no}")
+    if result.invoice_date:
+        bits.append(f"от {result.invoice_date}")
+    last_col = 10
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
+    ws["A1"] = " ".join(bits)
+    ws["A1"].font = title
+    ws.row_dimensions[1].height = 24
+    info = []
+    if result.supplier:
+        info.append(f"Поставщик: {result.supplier}")
+    if result.buyer:
+        info.append(f"Грузополучатель: {result.buyer}")
+    info.append(f"Позиций: {len(result.torg_rows)}")
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=last_col)
+    ws["A2"] = "     ".join(info)
+    ws["A2"].font = sub
+    headers = ["№", "Код", "Наименование", "Ед.", "Кол-во", "Цена", "Сумма без НДС", "Ставка", "НДС", "Сумма с НДС"]
+    for col, header in enumerate(headers, 1):
+        item = ws.cell(4, col, header)
+        item.font = head_font
+        item.fill = head_fill
+        item.alignment = center
+        item.border = thin
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = f"A4:J{4 + max(len(result.torg_rows), 1)}"
+    money_cols = {5, 6, 7, 9, 10}
+    for i, row in enumerate(result.torg_rows):
+        r = 5 + i
+        vals = [
+            row.n,
+            row.code,
+            row.name,
+            row.unit,
+            float(row.qty) if row.qty is not None else None,
+            float(row.price) if row.price is not None else None,
+            float(row.sum_wo) if row.sum_wo is not None else None,
+            row.rate,
+            float(row.vat) if row.vat is not None else None,
+            float(row.sum_w) if row.sum_w is not None else None,
+        ]
+        for col, value in enumerate(vals, 1):
+            item = ws.cell(r, col, value)
+            item.font = cell
+            item.border = thin
+            item.alignment = Alignment(wrap_text=True, vertical="center") if col == 3 else center
+            if col in money_cols and value is not None:
+                item.number_format = "#,##0.00" if col != 5 else "#,##0.000"
+                item.alignment = right
+            if i % 2:
+                item.fill = alt
+        ws.row_dimensions[r].height = 30
+    tr = 5 + len(result.torg_rows)
+    for col in range(1, last_col + 1):
+        ws.cell(tr, col).fill = total_fill
+        ws.cell(tr, col).border = thin
+        ws.cell(tr, col).font = bold
+    ws.cell(tr, 1, "Всего по накладной")
+    if result.stated_wo is not None:
+        ws.cell(tr, 7, float(result.stated_wo)).number_format = "#,##0.00"
+    if result.stated_vat is not None:
+        ws.cell(tr, 9, float(result.stated_vat)).number_format = "#,##0.00"
+    if result.stated_total is not None:
+        ws.cell(tr, 10, float(result.stated_total)).number_format = "#,##0.00"
+    for col, width in enumerate([6, 16, 55, 8, 12, 12, 16, 10, 14, 16], 1):
+        ws.column_dimensions[get_column_letter(col)].width = width
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.fitToPage = True
